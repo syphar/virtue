@@ -1,3 +1,6 @@
+use std::path::PathBuf;
+use std::{env, fs, path};
+
 use super::{GenEnum, GenStruct, GenerateMod, Impl, ImplFor, StreamBuilder, StringOrIdent};
 use crate::parse::{GenericConstraints, Generics};
 use crate::prelude::{Ident, TokenStream};
@@ -157,35 +160,24 @@ impl Generator {
     ///
     /// The outputted file is unformatted. Use `cargo fmt -- target/generated/<crate_name>/<file>.rs` to format the file.
     pub fn export_to_file(&self, crate_name: &str, file_postfix: &str) -> bool {
-        use std::io::Write;
+        let Some(build_dir) = find_build_dir() else {
+            return false;
+        };
 
-        if let Ok(var) = std::env::var("CARGO_MANIFEST_DIR") {
-            let mut path = std::path::PathBuf::from(var);
-            loop {
-                {
-                    let mut path = path.clone();
-                    path.push("target");
-                    if path.exists() {
-                        path.push("generated");
-                        path.push(crate_name);
-                        if std::fs::create_dir_all(&path).is_err() {
-                            return false;
-                        }
-                        path.push(format!("{}_{}.rs", self.target_name(), file_postfix));
-                        if let Ok(mut file) = std::fs::File::create(path) {
-                            let _ = file.write_all(self.stream.stream.to_string().as_bytes());
-                            return true;
-                        }
-                    }
-                }
-                if let Some(parent) = path.parent() {
-                    path = parent.into();
-                } else {
-                    break;
-                }
-            }
+        if !build_dir.exists() {
+            return false;
         }
-        false
+
+        let path = build_dir.join("generated").join(crate_name).join(format!(
+            "{}_{}.rs",
+            self.target_name(),
+            file_postfix
+        ));
+        if fs::create_dir_all(path.parent().unwrap()).is_err() {
+            return false;
+        }
+
+        fs::write(&path, self.stream.stream.to_string().as_bytes()).is_ok()
     }
 
     /// Consume the contents of this generator. This *must* be called, or else the generator will panic on drop.
@@ -244,6 +236,56 @@ impl super::Parent for Generator {
     fn generic_constraints(&self) -> Option<&GenericConstraints> {
         self.generic_constraints.as_ref()
     }
+}
+
+/// tries to build the build dir of the current user.
+///
+/// Generally generated code should be written into OUT_DIR,
+/// but we additionally want to write the generated files into a
+/// more convenient location for debugging purposes.
+///
+/// Cargo can now differentate between a `target-dir` and a `build-dir`.
+/// Where target-dir is for build-output, and build-dir for build artifacts.
+///
+/// We could argue that this debug output is a target artifact, but sadly
+/// there is no easy way to reach it from a build script.
+fn find_build_dir() -> Option<path::PathBuf> {
+    let pkg_name =
+        env::var("CARGO_PKG_NAME").expect("CARGO_PKG_NAME env missing. Are we in a build script?");
+
+    let mut out_dir =
+        PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR env missing. Are we in a build script?"));
+
+    fn pop_when_ends_matches<F>(mut out_dir: PathBuf, check: F) -> Option<PathBuf>
+    where
+        F: FnOnce(&str) -> bool,
+    {
+        let last = out_dir
+            .components()
+            .rev()
+            .next()
+            .unwrap()
+            .as_os_str()
+            .to_str()?;
+
+        if check(last) {
+            out_dir.pop();
+            Some(out_dir)
+        } else {
+            None
+        }
+    }
+
+    fn pop_when_ends_with(out_dir: PathBuf, name: &str) -> Option<PathBuf> {
+        pop_when_ends_matches(out_dir, |last| last == name)
+    }
+
+    out_dir = pop_when_ends_with(out_dir, "out")?;
+    out_dir = pop_when_ends_matches(out_dir, |last| last.starts_with(&format!("{pkg_name}-")))?;
+    out_dir = pop_when_ends_with(out_dir, "build")?;
+    out_dir = pop_when_ends_with(out_dir, "debug")?;
+
+    Some(out_dir)
 }
 
 #[cfg(test)]
